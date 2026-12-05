@@ -11,13 +11,27 @@ root_dir: std.Io.Dir,
 /// directory (editor and dev) or the project's `asset_pack` (shipping).
 asset_source: zimp.runtime.AssetStore.Source = .loose,
 
+/// Recooks loose assets as sources change, with the default watcher options
+/// (shader tools searched for on PATH).
 pub fn watchAssets(self: *const Project, allocator: std.mem.Allocator, io: std.Io) !*zimp.WatchHandle {
+    return self.watchAssetsWithOptions(allocator, io, .{});
+}
+
+/// `watchAssets` with explicit options, such as the shader tools every cook
+/// spawns. The handle copies what it keeps, so `options` may be freed once
+/// this returns.
+pub fn watchAssetsWithOptions(
+    self: *const Project,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: zimp.WatchOptions,
+) !*zimp.WatchHandle {
     return zimp.WatchHandle.start(
         allocator,
         io,
         &self.manifest,
         self.root_dir,
-        .{},
+        options,
         .{},
     );
 }
@@ -120,4 +134,47 @@ test "loadDefaultScene fails when the manifest has no default scene" {
         error.DefaultSceneNotFound,
         project.loadDefaultScene(testing.allocator, testing.io),
     );
+}
+
+test "watchAssetsWithOptions gives the watcher's cooks the configured shader tools" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "assets");
+
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const slangc = try std.fs.path.join(testing.allocator, &.{ root, "sdk", "slangc" });
+    defer testing.allocator.free(slangc);
+
+    var project = Project{ .manifest = testManifest(null), .root_dir = tmp.dir };
+
+    // The handle copies the tools, so these strings may die after the call.
+    var tools = try zimp.ShaderToolchain.resolve(testing.allocator, testing.io, .{
+        .environment = .{ .slangc = slangc },
+    });
+    const handle = project.watchAssetsWithOptions(testing.allocator, testing.io, .{ .tools = tools }) catch |err| {
+        tools.deinit(testing.allocator);
+        return err;
+    };
+    defer project.stopWatchingAssets(handle);
+    tools.deinit(testing.allocator);
+
+    try handle.waitForInitialCook();
+    try testing.expectEqualStrings(slangc, handle.watcher.ctx.tools.slangc.path);
+    try testing.expectEqual(.environment, handle.watcher.ctx.tools.slangc.source);
+    try testing.expectEqualStrings("spirv-cross", handle.watcher.ctx.tools.spirv_cross.path);
+}
+
+test "watchAssets searches PATH for the shader tools" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "assets");
+
+    var project = Project{ .manifest = testManifest(null), .root_dir = tmp.dir };
+    const handle = try project.watchAssets(testing.allocator, testing.io);
+    defer project.stopWatchingAssets(handle);
+
+    try handle.waitForInitialCook();
+    try testing.expectEqualStrings("slangc", handle.watcher.ctx.tools.slangc.path);
+    try testing.expectEqual(.default, handle.watcher.ctx.tools.slangc.source);
 }
